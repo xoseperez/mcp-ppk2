@@ -1,0 +1,2 @@
+mcp
+ppk2-api @ git+https://github.com/IRNAS/ppk2-api-python.git@a686f1c8f47f91450890d4e69a91190103526d8d

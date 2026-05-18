@@ -1,0 +1,9 @@
+# Basics, ignore every dotfile except .gitignore
+.*
+!.gitignore
+
+# Python
+__pycache__/
+
+# Upstream library (installed via pip)
+ppk2-api-python/
