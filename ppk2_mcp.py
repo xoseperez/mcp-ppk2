@@ -20,7 +20,7 @@ from phase_detect import (
     check_sleep_stable,
     detect_phases,
 )
-from usb_power import USBPowerControl
+from usb_power import USBPowerControl, locate_dut
 from config import Config, WorkingMode
 
 mcp = FastMCP("mcp-ppk2")
@@ -43,6 +43,8 @@ def ppk2_set_mode(
     mode: str,
     usb_hub: str = "",
     usb_port: int = 0,
+    usb_device: str = "",
+    usb_serial: str = "",
 ) -> str:
     """Set the working mode for flash/profile transitions. Persisted across sessions.
 
@@ -50,14 +52,23 @@ def ppk2_set_mode(
       manual — USB flashing, no per-port power switching. Agent must ask user
                to plug USB before flashing and unplug before profiling.
       ppps   — USB flashing with uhubctl per-port power switching. MCP controls
-               VBUS automatically. Requires usb_hub and usb_port.
+               VBUS automatically. Give usb_device (preferred), or usb_hub
+               and usb_port.
       jtag   — JTAG/SWD flashing. Device powered by PPK2 during flash. MCP
                power-cycles DUT to restart before profiling. No USB involved.
 
     Args:
         mode: One of "manual", "ppps", "jtag".
-        usb_hub: uhubctl hub location (e.g. "2-1"). Required for ppps mode.
-        usb_port: uhubctl port number for DUT USB. Required for ppps mode.
+        usb_hub: uhubctl hub location (e.g. "2-1"); for a USB 3 hub, either
+            half's location. ppps mode, when usb_device is not given.
+        usb_port: uhubctl port number for DUT USB. ppps mode, when usb_device
+            is not given.
+        usb_device: The DUT's USB VID:PID as lsusb shows it (e.g. "303a:1001").
+            The DUT must be plugged in and powered over USB: the hub and port
+            that power it are looked up from it and saved. Preferred over
+            usb_hub/usb_port.
+        usb_serial: The DUT's USB serial number, needed only when several
+            connected devices share its VID:PID.
     """
     global _config, _usb
 
@@ -66,26 +77,52 @@ def ppk2_set_mode(
     except ValueError:
         return f"Error: Invalid mode '{mode}'. Must be one of: manual, ppps, jtag."
 
+    found = None
     if wm == WorkingMode.PPPS:
-        if not usb_hub or usb_port <= 0:
-            return "Error: ppps mode requires usb_hub and usb_port."
+        if usb_device and (usb_hub or usb_port):
+            return "Error: pass either usb_device or usb_hub and usb_port, not both."
+        if not usb_device and (not usb_hub or usb_port <= 0):
+            return (
+                "Error: ppps mode requires usb_device (the DUT's VID:PID, with the DUT "
+                "plugged in), or usb_hub and usb_port."
+            )
+        if usb_device:
+            try:
+                found = locate_dut(usb_device, usb_serial)
+            except RuntimeError as e:
+                return f"Error: {e} Mode not changed."
+            usb_hub, usb_port = found.control.hub, found.control.port
 
-    _config = Config(mode=wm, usb_hub=usb_hub, usb_port=usb_port)
+    _config = Config(
+        mode=wm,
+        usb_hub=usb_hub,
+        usb_port=usb_port,
+        usb_device=found.device.vid_pid if found else "",
+        usb_serial=usb_serial if found else "",
+    )
     _config.save()
 
     # Set up USB control if ppps
     _usb = None
-    if wm == WorkingMode.PPPS:
-        try:
-            _usb = USBPowerControl(usb_hub, usb_port)
-        except RuntimeError as e:
-            return f"Mode set to ppps but USB power control failed: {e}"
+    usb_lines: list[str] = []
+    if found is not None:
+        _usb = found.control
+        usb_lines = [f"Found the DUT at {found.device.describe()}."]
+        usb_lines += _usb_report(found.control, found.warnings)
+        if found.also_powered:
+            usb_lines.append(
+                "Also loses power with the DUT: "
+                + "; ".join(d.describe() for d in found.also_powered)
+            )
+    elif wm == WorkingMode.PPPS:
+        _usb, usb_lines = _setup_usb(usb_hub, usb_port)
 
     lines = [f"Working mode: {wm.value}"]
     if wm == WorkingMode.MANUAL:
         lines.append("You must ask the user to plug/unplug the USB cable at each flash/profile transition.")
     elif wm == WorkingMode.PPPS:
         lines.append(f"USB VBUS control via uhubctl: hub {usb_hub} port {usb_port}.")
+        lines.extend(usb_lines)
     elif wm == WorkingMode.JTAG:
         lines.append("Device powered by PPK2. JTAG/SWD programmer must NOT supply power to DUT.")
     return "\n".join(lines)
@@ -97,6 +134,11 @@ def ppk2_get_mode() -> str:
     lines = [f"Working mode: {_config.mode.value}"]
     if _config.mode == WorkingMode.PPPS:
         lines.append(f"USB hub: {_config.usb_hub}, port: {_config.usb_port}")
+        if _config.usb_device:
+            serial = f", serial {_config.usb_serial}" if _config.usb_serial else ""
+            lines.append(f"Found from the DUT {_config.usb_device}{serial} when the mode was set.")
+        if _usb is not None and _usb.halves:
+            lines.append(f"Switches together: {' + '.join(_usb.halves)}")
     return "\n".join(lines)
 
 
@@ -169,27 +211,25 @@ def ppk2_connect(
 
     # Set up USB power control from persisted config (ppps mode)
     _usb = None
-    usb_status = "not configured (mode: {})".format(_config.mode.value)
+    usb_lines = ["not configured (mode: {})".format(_config.mode.value)]
     if _config.mode == WorkingMode.PPPS and _config.usb_hub and _config.usb_port > 0:
-        try:
-            _usb = USBPowerControl(_config.usb_hub, _config.usb_port)
-            usb_status = f"hub {_config.usb_hub} port {_config.usb_port}"
-        except RuntimeError as e:
-            usb_status = f"failed: {e}"
+        _usb, usb_lines = _setup_usb(_config.usb_hub, _config.usb_port)
+        usb_lines.insert(0, f"hub {_config.usb_hub} port {_config.usb_port}")
 
     # Reset measurement history
     _measurements = []
 
     time.sleep(0.5)  # let device settle
 
-    return (
-        f"Connected to PPK2 (serial: {serial_number}) at {port}\n"
-        f"Mode: source meter @ {voltage_mV}mV\n"
-        f"Working mode: {_config.mode.value}\n"
-        f"Thresholds: burst={burst_threshold_mA}mA, active={active_threshold_mA}mA, sleep={sleep_threshold_mA}mA\n"
-        f"USB power control: {usb_status}\n"
-        f"Ready to profile."
-    )
+    return "\n".join([
+        f"Connected to PPK2 (serial: {serial_number}) at {port}",
+        f"Mode: source meter @ {voltage_mV}mV",
+        f"Working mode: {_config.mode.value}",
+        f"Thresholds: burst={burst_threshold_mA}mA, active={active_threshold_mA}mA, sleep={sleep_threshold_mA}mA",
+        f"USB power control: {usb_lines[0]}",
+        *usb_lines[1:],
+        "Ready to profile.",
+    ])
 
 
 @mcp.tool()
@@ -225,6 +265,17 @@ def ppk2_profile(
             "from the DUT, then call ppk2_profile again with usb_disconnected=True."
         )
 
+    # Without a working USB switch the DUT stays on USB power, and the capture
+    # would read near zero instead of failing.
+    usb = None
+    if _config.mode == WorkingMode.PPPS:
+        if _usb is None:
+            return (
+                "Error: ppps mode, but USB power control is not set up. "
+                "Call ppk2_set_mode with usb_hub and usb_port."
+            )
+        usb = _usb
+
     # Ensure device is fully powered down before profiling:
     # 1. Cut PPK2 DUT power
     # 2. Cut USB VBUS (ppps mode only)
@@ -232,13 +283,21 @@ def ppk2_profile(
     # 4. Start measuring, then power ON for a clean cold boot
     _ppk2.toggle_DUT_power("OFF")
 
-    if _config.mode == WorkingMode.PPPS and _usb is not None:
+    if usb is not None:
         try:
-            _usb.power_off()
+            usb.power_off()
         except RuntimeError as e:
-            return f"Error cutting USB power: {e}"
+            return f"Error: could not confirm USB power is cut, not profiling. {e}"
 
     time.sleep(1.0)  # let all power paths drain fully
+
+    # The kernel can power a port again behind uhubctl's back (it resets a hub
+    # whose port went off without its asking), so look again before measuring.
+    if usb is not None and usb.is_off() is False:
+        return (
+            f"Error: USB power came back on at hub {usb.hub} port {usb.port} "
+            "before measuring started, not profiling."
+        )
 
     # Collect samples
     all_samples: list[float] = []
@@ -269,6 +328,8 @@ def ppk2_profile(
         time.sleep(0.1)
         _ppk2.stop_measuring()
 
+    usb_repowered = usb is not None and usb.is_off() is False
+
     if not all_samples:
         return "Error: No samples captured. Check device connection."
 
@@ -285,11 +346,18 @@ def ppk2_profile(
         "duration_s": capture_duration,
         "voltage_mV": _voltage_mV,
         "timestamp": time.time(),
+        "usb_repowered": usb_repowered,
     }
     _measurements.append(measurement)
 
     # Format output
     lines = []
+    if usb_repowered:
+        lines.append(
+            f"WARNING: USB power came back on at hub {usb.hub} port {usb.port} during "
+            "the capture. The DUT may have drawn current from USB, so these readings "
+            "are not valid."
+        )
     if label:
         lines.append(f"Profile: {label}")
     for i, phase in enumerate(phases, 1):
@@ -450,6 +518,30 @@ def ppk2_disconnect() -> str:
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
+
+
+def _setup_usb(hub: str, port: int) -> tuple[USBPowerControl | None, list[str]]:
+    """Create the uhubctl wrapper and check the hub. Returns it with lines to report."""
+    try:
+        usb = USBPowerControl(hub, port)
+    except RuntimeError as e:
+        return None, [f"USB power control unavailable: {e}"]
+    try:
+        warnings = usb.probe()
+    except RuntimeError as e:
+        # Keep the wrapper: the hub may only be unplugged right now, and every
+        # switch checks the hub again first. Profiling refuses until it passes.
+        return usb, [
+            f"Hub check failed: {e}",
+            "ppk2_profile will refuse to run until the hub check passes.",
+        ]
+    return usb, _usb_report(usb, warnings)
+
+
+def _usb_report(usb: USBPowerControl, warnings: list[str]) -> list[str]:
+    lines = [f"Switches together: {' + '.join(usb.halves)}"]
+    lines += [f"Warning: {w}" for w in warnings]
+    return lines
 
 
 def _pct_change(old: float, new: float) -> str:

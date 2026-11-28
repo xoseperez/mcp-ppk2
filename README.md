@@ -53,21 +53,57 @@ Fully automated USB power switching via `uhubctl`. Configured once via `ppk2_set
 <img src="assets/mode-ppps.svg" alt="PPPS mode wiring" width="1000">
 
 ```
-ppk2_set_mode(mode="ppps", usb_hub="2-1", usb_port=1)
+ppk2_set_mode(mode="ppps", usb_device="303a:1001")   # DUT plugged in: finds its hub and port
 ppk2_connect(voltage_mV=3700)
 ppk2_usb_power_on()          # VBUS on for flashing
 # flash firmware
 ppk2_profile(label="v1")     # cuts VBUS, profiles
 ```
 
-Many hubs advertise ppps but don't actually cut VBUS (including most GenesysLogic hubs in dock stations). Always verify that the device actually loses power when uhubctl reports the port as off. See the [uhubctl tested devices list](https://github.com/mvp/uhubctl#compatible-usb-hubs) for confirmed working hubs.
+#### Finding the DUT's port
 
-`uhubctl` requires root or a udev rule:
+Pass the DUT's USB VID:PID as `usb_device`, with the DUT plugged into the switchable hub and powered over USB. `lsusb` shows the VID:PID. If you're not sure which line is the DUT, run `lsusb` with the DUT unplugged and again with it plugged in, and take the line that appeared. The server then:
+
+1. **Finds the DUT** in `/sys/bus/usb/devices`. Its kernel name gives the hub and port: `7-1.3.1.3` is port 3 of hub `7-1.3.1`.
+2. **Walks up if needed.** If that hub can't switch power (a dev board's own hub chip, or a cheap hub in between), it tries the hubs further up, nearest first. It reports where the cut happens and what else loses power along with the DUT.
+3. **Refuses** if the PPK2 itself would lose power too, or if several connected devices match. In that case, pass `usb_serial`.
+4. **Saves the hub and port.** The DUT drops off the bus whenever its power is cut, so it is only looked up when the mode is set. Run `ppk2_set_mode` again after moving the hub or the DUT to another port.
+
+`usb_hub` and `usb_port` still set the port by hand. To find them, run `uhubctl` and pick the hub and port whose line shows the DUT's VID:PID.
+
+#### Choosing a hub
+
+Many hubs advertise ppps but don't actually cut VBUS (including most GenesysLogic hubs in dock stations). The DUT dropping off the bus is not proof. Check that it really loses power when uhubctl reports the port as off: look at a power LED on the port, a USB meter, or the DUT going dark. See the [uhubctl tested devices list](https://github.com/mvp/uhubctl#compatible-usb-hubs) for confirmed working hubs.
+
+Hubs checked so far:
+
+| Hub | USB IDs | Result |
+|-----|---------|--------|
+| UUGear MEGA4 (VIA VL817) | `2109:0817` + `2109:2817` | Cuts VBUS, only with both halves off. Use either half's location as `usb_hub`. Checked with uhubctl 2.6.0 (2026-11-28), not yet in a profiling run. |
+
+#### USB 3 hubs are two hubs
+
+A USB 3 hub appears to the host as two hubs, a USB 2 one and a USB 3 one, each at its own location. On a MEGA4 behind a dock, for example, they were `8-1.3` and `7-1.3.1`. Every physical port appears on both, and its VBUS only goes off when the port is off on **both**. Switching one half only drops the data connection on that half: the DUT leaves the bus but stays powered.
+
+uhubctl switches both halves when given either location. It won't with `-e`, which this server never passes. A half that gets missed fails silently, so the server checks:
+
+- **When ppps is set up:** `ppk2_set_mode` and `ppk2_connect` run `uhubctl -l <hub> -p <port>` and report which hubs are switched together. They flag a port the hub doesn't have (uhubctl itself exits 0 and does nothing) and a USB 3 half found without its USB 2 half. They warn when only one hub is found, and when the kernel's per-port `disable` file is missing or not writable.
+- **After every switch:** each of those hubs must show the port in its new state, both in uhubctl's output and in the kernel's `/sys/bus/usb/devices/<hub>:1.0/<hub>-port<N>/disable` file (`1` = unpowered). Reading that file makes the kernel ask the hub. `ppk2_profile` refuses to measure if the cut can't be confirmed.
+- **During profiling:** `ppk2_profile` reads the kernel's state again just before measuring, and again after the capture. If the power came back by then, it refuses to measure or flags the capture.
+
+#### Permissions
+
+`uhubctl` requires root or udev rules. uhubctl must be able to open both halves of the hub, and they can have different vendor IDs. On Linux 6.0+, the per-port `disable` files must also be writable, so that uhubctl switches the port through the kernel and the kernel keeps it off. Without that, uhubctl has to send raw hub requests. The kernel then sees the port drop without having asked for it, and may reset the hub, which powers the port again a few seconds later. (Seen on the MEGA4 with `uhubctl -S`: the device came back about 1.5 s after it dropped.)
 
 ```
-# /etc/udev/rules.d/52-usb-hub-power.rules
-SUBSYSTEM=="usb", ATTR{idVendor}=="05e3", MODE="0666"
+# /etc/udev/rules.d/52-usb.rules
+SUBSYSTEM=="usb", DRIVER=="hub|usb", MODE="0666", ATTR{idVendor}=="05e3"
+SUBSYSTEM=="usb", DRIVER=="hub|usb", MODE="0666", ATTR{idVendor}=="2109"
+# Linux 6.0 or later: let uhubctl switch ports through the kernel
+SUBSYSTEM=="usb", DRIVER=="hub|usb", RUN="/bin/sh -c \"chmod -f 666 $sys$devpath/*port*/disable || true\""
 ```
+
+Use your hub's vendor IDs: `05e3` is Genesys and `2109` is VIA. Then replug the hub, or run `sudo udevadm control --reload && sudo udevadm trigger --attr-match=subsystem=usb`.
 
 ### jtag
 
@@ -95,8 +131,14 @@ Set the working mode. Persisted across sessions.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `mode` | str | required | `"manual"`, `"ppps"`, or `"jtag"` |
-| `usb_hub` | str | `""` | uhubctl hub location (e.g. `"2-1"`). Required for ppps. |
-| `usb_port` | int | 0 | uhubctl port number. Required for ppps. |
+| `usb_device` | str | `""` | The DUT's USB VID:PID (e.g. `"303a:1001"`). The DUT must be plugged in and powered. The server finds and saves the hub and port that power it. Preferred for ppps. |
+| `usb_serial` | str | `""` | The DUT's USB serial number, needed only when several connected devices share its VID:PID. |
+| `usb_hub` | str | `""` | uhubctl hub location (e.g. `"2-1"`). For a USB 3 hub, either half's location. For ppps when `usb_device` is not given. |
+| `usb_port` | int | 0 | uhubctl port number. For ppps when `usb_device` is not given. |
+
+Pass either `usb_device` or `usb_hub` and `usb_port`. If `usb_device` can't be found, the mode is left unchanged (see [Finding the DUT's port](#finding-the-duts-port)).
+
+In ppps mode it checks the hub right away and reports which hubs are switched together, plus any warnings (see [USB 3 hubs are two hubs](#usb-3-hubs-are-two-hubs)). The mode is saved even when the check fails, for example with the hub unplugged. Every switch repeats the check, and `ppk2_profile` refuses to run until it passes.
 
 ### `ppk2_get_mode`
 
@@ -117,6 +159,8 @@ Connect to PPK2 and configure source meter voltage and phase detection threshold
 ### `ppk2_profile`
 
 Full capture with automatic phase segmentation. Sequence: power off DUT, cut USB VBUS (ppps), drain capacitors, start measuring, power on DUT, capture until sleep detected, analyze phases.
+
+In ppps mode it refuses to measure unless the VBUS cut is confirmed, both right after switching and again after draining. If VBUS comes back during the capture, the result starts with a `WARNING:` line, and the stored measurement has `usb_repowered: true`.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|

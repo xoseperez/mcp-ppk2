@@ -26,7 +26,7 @@ User must physically plug/unplug USB cable at each transition.
 
 Fully automated USB power switching. Requires a hub that actually supports ppps (see README.md).
 
-1. `ppk2_set_mode(mode="ppps", usb_hub="2-1", usb_port=1)` — configure once
+1. Configure once, using the DUT to find its port. Ask the user to plug the DUT into the switchable hub. Find its VID:PID with `lsusb`; if unsure, compare `lsusb` with the DUT unplugged and plugged in. Then call `ppk2_set_mode(mode="ppps", usb_device="303a:1001")`, adding `usb_serial` if several devices share the VID:PID. The tool finds the hub and port, and reports which hubs uhubctl switches together (two for a USB 3 hub: its USB 2 and USB 3 halves). It also lists anything else that loses power with the DUT, plus any warnings. Pass all of that on to the user. A warning means the power may not really be cut. Call it again whenever the hub or the DUT moves to another port. (`usb_hub` + `usb_port` set the port by hand instead.)
 2. `ppk2_connect(voltage_mV=3700)`
 3. `ppk2_usb_power_on()`, then flash: `platformio run -t upload`
 4. `ppk2_profile(label="my-label")` — automatically cuts USB VBUS before profiling
@@ -95,3 +95,5 @@ Key insight from testing: idle/sleep current between uplinks typically dominates
 - Phase durations of 0.00s for fast TX bursts — the 100kHz-to-1kHz downsampling in phase detection loses resolution on sub-millisecond events. The current values are still accurate.
 - The PPK2 serial port can only be opened by one process. Close nRF Connect Power Profiler before using the MCP server. If the port is locked, check with `lsof /dev/ttyACMx`.
 - In ppps mode, `ppk2_profile` cuts USB VBUS as its first step. Call `ppk2_usb_power_on` before each flash.
+- In ppps mode, `ppk2_profile` refuses to measure when it can't confirm the cut. That happens when uhubctl missed a half of the hub, the port doesn't exist, or the kernel still reports the port powered. Don't work around it: report the error to the user. A capture whose output starts with `WARNING: USB power came back on` is not valid.
+- Never call `uhubctl` with `-e` or `-S` on the DUT's hub, and don't use `-a flash`. `-e` switches one half only, so the power stays on. With `-S` the kernel resets the hub and powers the port again. `flash` leaves the port off.

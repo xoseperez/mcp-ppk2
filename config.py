@@ -25,9 +25,20 @@ class Config:
     # ppps-only settings
     usb_hub: str = ""
     usb_port: int = 0
+    # The DUT that usb_hub/usb_port were found from, if any. Only reported;
+    # the DUT is off the bus whenever its port is off, so it can't be looked
+    # up again at switching time.
+    usb_device: str = ""
+    usb_serial: str = ""
 
     def save(self) -> None:
-        data = {"mode": self.mode.value, "usb_hub": self.usb_hub, "usb_port": self.usb_port}
+        data = {
+            "mode": self.mode.value,
+            "usb_hub": self.usb_hub,
+            "usb_port": self.usb_port,
+            "usb_device": self.usb_device,
+            "usb_serial": self.usb_serial,
+        }
         CONFIG_PATH.write_text(json.dumps(data, indent=2) + "\n")
 
     @classmethod
@@ -40,6 +51,8 @@ class Config:
                 mode=WorkingMode(data.get("mode", "manual")),
                 usb_hub=data.get("usb_hub", ""),
                 usb_port=data.get("usb_port", 0),
+                usb_device=data.get("usb_device", ""),
+                usb_serial=data.get("usb_serial", ""),
             )
         except (json.JSONDecodeError, ValueError):
             return cls()
